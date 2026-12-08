@@ -93,6 +93,8 @@ int main(int argc, char** argv) {
     }
     settings::set(opt, false);  // this run only; the menu saves its changes
     g_render_scale = opt.scale;
+    if (const char* p = getenv("BOTW_PROFILE"); p && strcmp(p, "1") == 0)
+        LOG("[V1] profiler enabled; requested scale=%.3f target_fps=%d", opt.scale, opt.fps);
     if (g_game_root.empty()) {
         if (const char* e = getenv("BOTW_GAME")) g_game_root = e;
     }

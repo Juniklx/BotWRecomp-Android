@@ -29,6 +29,9 @@
 #include "Cafe/HW/Latte/Core/LatteTiming.h" // vsync control
 
 #include <cstdint>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <glslang/Public/ShaderLang.h>
 
 #ifndef VK_API_VERSION_MAJOR
@@ -798,6 +801,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	QueryAvailableFormats();
 	CreateCommandPool();
 	CreateCommandBuffers();
+	V1Init();
 	CreateDescriptorPool();
 	swapchain_createDescriptorSetLayout();
 
@@ -918,7 +922,11 @@ VulkanRenderer::~VulkanRenderer()
 	delete defaultShaders.copySurface_psDepth2Color;
 	defaultShaders.copySurface_psDepth2Color = nullptr;
 
-	// destroy misc
+	// destroy misc (existing shutdown has already waited for the device).
+	if (m_v1QueryPool != VK_NULL_HANDLE) {
+		vkDestroyQueryPool(m_logicalDevice, m_v1QueryPool, nullptr);
+		m_v1QueryPool = VK_NULL_HANDLE;
+	}
 	for (auto& it : m_cmdBufferFences)
 	{
 		vkDestroyFence(m_logicalDevice, it, nullptr);
@@ -2135,6 +2143,88 @@ void VulkanRenderer::DrawEmptyFrame(bool mainWindow)
 	SwapBuffers(mainWindow, !mainWindow);
 }
 
+namespace {
+uint64_t v1NowNs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}
+
+void VulkanRenderer::V1Init()
+{
+    const char* env = std::getenv("BOTW_PROFILE");
+    m_v1Enabled = env && std::strcmp(env, "1") == 0;
+    if (!m_v1Enabled) return;
+    m_v1ReportStart = v1NowNs();
+    uint32_t count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &count, nullptr);
+    std::vector<VkQueueFamilyProperties> families(count);
+    vkGetPhysicalDeviceQueueFamilyProperties(m_physicalDevice, &count, families.data());
+    if (m_indices.graphicsFamily < 0 || static_cast<uint32_t>(m_indices.graphicsFamily) >= count ||
+        !vkCmdWriteTimestamp || !vkGetQueryPoolResults) {
+        cemuLog_log(LogType::Force, "[V1-GPU] timestamps unavailable; CPU submit/fence timing only");
+        return;
+    }
+    m_v1TimestampBits = families[m_indices.graphicsFamily].timestampValidBits;
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(m_physicalDevice, &props);
+    m_v1TimestampPeriod = props.limits.timestampPeriod;
+    if (!m_v1TimestampBits || m_v1TimestampBits > 64 || !(m_v1TimestampPeriod > 0)) {
+        cemuLog_log(LogType::Force, "[V1-GPU] queue timestamps unsupported");
+        return;
+    }
+    VkQueryPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    info.queryCount = 2 * kCommandBufferPoolSize;
+    if (vkCreateQueryPool(m_logicalDevice, &info, nullptr, &m_v1QueryPool) != VK_SUCCESS) {
+        m_v1QueryPool = VK_NULL_HANDLE;
+        cemuLog_log(LogType::Force, "[V1-GPU] query pool creation failed");
+        return;
+    }
+    cemuLog_log(LogType::Force, "[V1-GPU] enabled: timestamp bits={} period={} ns", m_v1TimestampBits, m_v1TimestampPeriod);
+}
+void VulkanRenderer::V1Begin()
+{
+    if (!m_v1QueryPool) return;
+    const uint32_t q = static_cast<uint32_t>(2 * m_commandBufferIndex);
+    vkCmdResetQueryPool(m_state.currentCommandBuffer, m_v1QueryPool, q, 2);
+    vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_v1QueryPool, q);
+}
+void VulkanRenderer::V1End()
+{
+    if (!m_v1QueryPool) return;
+    vkCmdWriteTimestamp(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        m_v1QueryPool, static_cast<uint32_t>(2 * m_commandBufferIndex + 1));
+}
+void VulkanRenderer::V1Collect(size_t slot)
+{
+    if (!m_v1QueryPool) return;
+    uint64_t values[2]{};
+    // Only called after the existing fence is signaled. No WAIT_BIT, no extra fence.
+    if (vkGetQueryPoolResults(m_logicalDevice, m_v1QueryPool, static_cast<uint32_t>(2 * slot), 2,
+        sizeof(values), values, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        ++m_v1Missing;
+        return;
+    }
+    const uint64_t mask = m_v1TimestampBits == 64 ? UINT64_MAX : (uint64_t(1) << m_v1TimestampBits) - 1;
+    m_v1GpuNs += static_cast<uint64_t>(((values[1] - values[0]) & mask) * m_v1TimestampPeriod);
+    ++m_v1Samples;
+}
+void VulkanRenderer::V1Report()
+{
+    if (!m_v1Enabled) return;
+    const uint64_t now = v1NowNs(), elapsed = now - m_v1ReportStart;
+    if (elapsed < 5000000000ULL) return;
+    const double sec = elapsed / 1e9;
+    cemuLog_log(LogType::Force, "[V1-GPU] interval_s={:.3f} gpu_span_ms_per_s={:.2f} samples={} missing={} submits={} submit_cpu_ms_per_s={:.2f} fence_waits={} fence_wall_ms_per_s={:.2f} timestamps={}",
+        sec, m_v1GpuNs / 1e6 / sec, m_v1Samples, m_v1Missing, m_v1Submits,
+        m_v1SubmitNs / 1e6 / sec, m_v1Waits, m_v1FenceNs / 1e6 / sec, m_v1QueryPool ? 1 : 0);
+    m_v1ReportStart = now;
+    m_v1GpuNs = m_v1SubmitNs = m_v1FenceNs = 0;
+    m_v1Samples = m_v1Missing = m_v1Submits = m_v1Waits = 0;
+}
+
 void VulkanRenderer::InitFirstCommandBuffer()
 {
 	cemu_assert_debug(m_state.currentCommandBuffer == nullptr);
@@ -2148,6 +2238,7 @@ void VulkanRenderer::InitFirstCommandBuffer()
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
+	V1Begin();
 
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
@@ -2163,6 +2254,7 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 		VkResult fenceStatus = vkGetFenceStatus(m_logicalDevice, m_cmdBufferFences[m_commandBufferSyncIndex]);
 		if (fenceStatus == VK_SUCCESS)
 		{
+			V1Collect(m_commandBufferSyncIndex);
 			ProcessDestructionQueue();
 			m_uniformVarBufferReadIndex = m_cmdBufferUniformRingbufIndices[m_commandBufferSyncIndex];
 			m_commandBufferSyncIndex = (m_commandBufferSyncIndex + 1) % m_commandBuffers.size();
@@ -2188,7 +2280,9 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 {
 	cemu_assert_debug(m_commandBufferSyncIndex != m_commandBufferIndex);
 	// wait on least recently submitted command buffer
+	const uint64_t v1WaitStart = m_v1Enabled ? v1NowNs() : 0;
 	VkResult result = vkWaitForFences(m_logicalDevice, 1, &m_cmdBufferFences[m_commandBufferSyncIndex], true, UINT64_MAX);
+	if (m_v1Enabled) { m_v1FenceNs += v1NowNs() - v1WaitStart; ++m_v1Waits; }
 	if (result == VK_TIMEOUT)
 	{
 		cemuLog_log(LogType::Force, "vkWaitForFences: Returned VK_TIMEOUT on infinite fence");
@@ -2206,6 +2300,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	draw_endRenderPass();
 
 	occlusionQuery_notifyEndCommandBuffer();
+	V1End();
 
 	vkEndCommandBuffer(m_state.currentCommandBuffer);
 
@@ -2241,7 +2336,9 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	submitInfo.pWaitDstStageMask = semWaitStageMask;
 	submitInfo.pWaitSemaphores = waitSemArray;
 
+	const uint64_t v1SubmitStart = m_v1Enabled ? v1NowNs() : 0;
 	const VkResult result = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, m_cmdBufferFences[m_commandBufferIndex]);
+	if (m_v1Enabled) { m_v1SubmitNs += v1NowNs() - v1SubmitStart; ++m_v1Submits; }
 	if (result != VK_SUCCESS)
 		UnrecoverableError(fmt::format("failed to submit command buffer. Error {}", result).c_str());
 	m_numSubmittedCmdBuffers++;
@@ -2269,6 +2366,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
+	V1Begin();
 
 	// make sure some states are set for this command buffer
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
@@ -2285,6 +2383,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	m_recordedDrawcalls = 0;
 	m_submitThreshold = 300;
 	m_submitOnIdle = false;
+	V1Report();
 }
 
 // submit within next 10 drawcalls

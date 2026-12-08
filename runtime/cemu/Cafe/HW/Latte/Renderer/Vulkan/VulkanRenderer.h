@@ -665,6 +665,18 @@ private:
 	size_t m_commandBufferIDOfPrevFrame = 0;
 	std::array<size_t, kCommandBufferPoolSize> m_cmdBufferUniformRingbufIndices {}; // read index in the uniform ringbuffer after the command buffer finishes
 	std::array<VkFence, kCommandBufferPoolSize> m_cmdBufferFences;
+	// V1: optional queue timing; one pair of queries per command-buffer slot.
+	VkQueryPool m_v1QueryPool = VK_NULL_HANDLE;
+	uint32_t m_v1TimestampBits = 0;
+	double m_v1TimestampPeriod = 0;
+	bool m_v1Enabled = false;
+	uint64_t m_v1ReportStart = 0, m_v1GpuNs = 0, m_v1SubmitNs = 0, m_v1FenceNs = 0;
+	uint64_t m_v1Samples = 0, m_v1Missing = 0, m_v1Submits = 0, m_v1Waits = 0;
+	void V1Init();
+	void V1Begin();
+	void V1End();
+	void V1Collect(size_t slot);
+	void V1Report();
 	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_commandBuffers;
 	std::array<VkSemaphore, kCommandBufferPoolSize> m_commandBufferSemaphores;
 

@@ -1,4 +1,5 @@
 #include "thread.h"
+#include "v1_cpu_profile.h"
 
 #include <execinfo.h>
 #include <mach-o/dyld.h>
@@ -98,6 +99,7 @@ void note_main_wait(const char* kind, uint64_t ns) {
     g_wait_stats.push_back({kind, ns});
 }
 std::string main_wait_report() {
+    v1profile::report();
     std::lock_guard<std::mutex> l(g_wait_stats_lock);
     auto now = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(now - g_wait_stats_t0).count();
